@@ -243,6 +243,38 @@ async def test_sync_without_credentials_makes_no_requests(fake_http, db_session)
     assert calls == []
 
 
+@pytest.mark.asyncio
+async def test_sync_persists_watermark(fake_http, db_session):
+    """The status panel reads last_synced_at/last_synced_id from user_settings.
+
+    _save_config's allowlist used to omit both keys, so the watermark was
+    dropped on every run and the panel showed "Never" with ID 0 while imports
+    kept working off fingerprint dedup.
+    """
+    routes, _ = fake_http
+    await _configure(db_session, 7)
+    routes["/api/v1/auth/me"] = _FakeResponse(200, {"username": "brandon"})
+    routes["/api/v1/annotations"] = _FakeResponse(200, {
+        "items": [{
+            "id": 42,
+            "text": "A highlight worth keeping.",
+            "bookTitle": "Some Book",
+            "author": "Some Author",
+            "origin": "koreader",
+            "createdAt": "2026-01-01T00:00:00Z",
+        }],
+        "total": 1,
+    })
+
+    result = await bos.sync_from_bookorbit(db_session, user_id=7)
+
+    assert result["posted"] == 1
+    assert result["last_id"] == 42
+    config = await bos._get_config(db_session, 7)
+    assert config["last_synced_id"] == 42
+    assert config["last_synced_at"] != ""
+
+
 # ── Settings routes ─────────────────────────────────────────────────────────
 #
 # The JSON settings routes sit behind AuthMiddleware, which verifies an

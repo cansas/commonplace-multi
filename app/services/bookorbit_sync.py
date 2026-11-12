@@ -95,9 +95,14 @@ async def _get_config(db, user_id: int) -> dict:
 
 async def _save_config(db, user_id: int, config: dict) -> None:
     from app.services.user_settings import set_ as _us
+    # Both the settings form (url/credentials/enabled) and the sync's own
+    # bookkeeping (watermark, failure reason) go through here, so every key
+    # either path writes must be allowed — otherwise the watermark is silently
+    # dropped and the status panel shows "Never" forever.
     allowed = {
         "bookorbit_url", "bookorbit_api_key", "bookorbit_username",
         "bookorbit_password", "bookorbit_sync_enabled", "bookorbit_disabled_reason",
+        "bookorbit_last_synced_id", "bookorbit_last_synced_at",
     }
     for k in allowed:
         if k in config:
