@@ -21,7 +21,7 @@ Data ownership as the product, not a feature flag: everything lives on the opera
 ## Operating Context
 
 - Runs as a single Docker container on the operator's own server (Unraid in this household), SQLite, with `data/` holding the database and covers.
-- Highlights arrive from KOReader (sync plugin), Kindle clippings, Obsidian, the Readwise-compatible import API, BookOrbit, Readeck, and Readest.
+- Highlights arrive from KOReader (sync plugin), Kindle clippings, Obsidian, the Readwise-compatible import API, BookOrbit (annotations pulled with an API key, or a username and password where no key is set), Readeck, and Readest.
 - Daily use is a review ritual: a queue of highlights, current and best streaks, a heatmap, achievements, and Web Push reminders when a streak is at risk.
 - Accounts are provisioned by invitation from `/admin/users`. The first account (user_id 1) is the operator and is treated as admin.
 - Reading happens on phones and e-readers as much as on desktop, so the app is also a PWA.
