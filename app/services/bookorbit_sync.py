@@ -29,11 +29,61 @@ _PAGE_SIZE = 100
 _LOGIN_TIMEOUT = 15
 _ANNOTATION_TIMEOUT = 30
 
+# BookOrbit API routes used by the sync
+_AUTH_ME = "/api/v1/auth/me"
+_ANNOTATIONS = "/api/v1/annotations"
+
+
+# ── Auth helpers ────────────────────────────────────────────────────────────
+#
+# Two supported auth modes, resolved per request:
+#   1. API key  (BookOrbit >= the api-keys release) — stateless, sent as
+#      ``X-Api-Key``. Preferred: no password stored, revocable, scoped.
+#   2. Username + password — the original login flow, kept so existing
+#      installations keep working without any migration.
+# An API key wins when both are present.
+
+
+def auth_headers(api_key: str | None) -> dict:
+    """Header dict for API-key auth, or ``{}`` when no key is configured."""
+    key = (api_key or "").strip()
+    return {"X-Api-Key": key} if key else {}
+
+
+def has_credentials(config: dict) -> bool:
+    """Whether ``config`` has enough to attempt a sync."""
+    if not (config.get("url") or "").strip():
+        return False
+    if (config.get("api_key") or "").strip():
+        return True
+    return bool(
+        (config.get("username") or "").strip()
+        and (config.get("password") or "").strip()
+    )
+
+
+def _error_message(status: int, body: Any) -> str:
+    """Human-readable message from a BookOrbit error response."""
+    if not isinstance(body, dict):
+        return f"HTTP {status}"
+    msg = body.get("message") or body.get("error") or f"HTTP {status}"
+    code = body.get("errorCode") or ""
+    if code == "API_KEYS_DISABLED":
+        return "API keys are disabled on this BookOrbit server"
+    if code == "API_KEY_ROUTE_FORBIDDEN":
+        return "This BookOrbit route refuses API keys"
+    if code == "API_KEY_READ_ONLY":
+        return "This API key is read-only and the route needs write access"
+    if status == 429:
+        return "Too many invalid key attempts — BookOrbit is rate limiting"
+    return msg if isinstance(msg, str) else str(msg)
+
 
 async def _get_config(db, user_id: int) -> dict:
     from app.services.user_settings import get as _ug
     return {
         "url": await _ug(db, user_id, "bookorbit_url", ""),
+        "api_key": await _ug(db, user_id, "bookorbit_api_key", ""),
         "username": await _ug(db, user_id, "bookorbit_username", ""),
         "password": await _ug(db, user_id, "bookorbit_password", ""),
         "enabled": await _ug(db, user_id, "bookorbit_sync_enabled", False),
@@ -46,8 +96,8 @@ async def _get_config(db, user_id: int) -> dict:
 async def _save_config(db, user_id: int, config: dict) -> None:
     from app.services.user_settings import set_ as _us
     allowed = {
-        "bookorbit_url", "bookorbit_username", "bookorbit_password",
-        "bookorbit_sync_enabled", "bookorbit_disabled_reason",
+        "bookorbit_url", "bookorbit_api_key", "bookorbit_username",
+        "bookorbit_password", "bookorbit_sync_enabled", "bookorbit_disabled_reason",
     }
     for k in allowed:
         if k in config:
@@ -73,10 +123,44 @@ async def _json_request(
         return 0, {"error": str(e)}
 
 
-async def test_connection(url: str, username: str, password: str) -> dict:
-    if not url or not username or not password:
-        return {"ok": False, "error": "URL, username, and password are required"}
+async def test_connection(
+    url: str,
+    username: str = "",
+    password: str = "",
+    api_key: str = "",
+) -> dict:
+    """Test BookOrbit credentials.
+
+    Validates an API key against ``GET /api/v1/auth/me`` when one is given,
+    otherwise falls back to the username/password login POST. Returns
+    ``{"ok": True, "method": "api_key"|"password"}`` on success, or
+    ``{"ok": False, "method": ..., "error": "..."}``.
+    """
+    url = (url or "").strip()
+    if not url:
+        return {"ok": False, "error": "Server URL is required"}
+
     clean_url = url.rstrip("/")
+    key = (api_key or "").strip()
+
+    if key:
+        async with httpx.AsyncClient(timeout=_LOGIN_TIMEOUT) as client:
+            status, body = await _json_request(
+                client, f"{clean_url}{_AUTH_ME}", headers=auth_headers(key),
+            )
+        if status == 200:
+            info = body if isinstance(body, dict) else {}
+            return {
+                "ok": True,
+                "method": "api_key",
+                "username": info.get("username") or info.get("email") or "",
+                "access": info.get("access") or info.get("apiKeyAccess") or "",
+            }
+        return {"ok": False, "method": "api_key", "error": _error_message(status, body)}
+
+    if not username or not password:
+        return {"ok": False, "error": "Provide an API key, or a username and password"}
+
     async with httpx.AsyncClient(timeout=_LOGIN_TIMEOUT) as client:
         status, body = await _json_request(
             client, f"{clean_url}/api/v1/auth/login",
@@ -84,9 +168,8 @@ async def test_connection(url: str, username: str, password: str) -> dict:
             json_data={"username": username, "password": password},
         )
     if status == 200:
-        return {"ok": True}
-    msg = body.get("message") or body.get("error") or f"HTTP {status}"
-    return {"ok": False, "error": msg}
+        return {"ok": True, "method": "password"}
+    return {"ok": False, "method": "password", "error": _error_message(status, body)}
 
 
 async def sync_from_bookorbit(db, user_id: int = 1) -> dict:
@@ -94,26 +177,40 @@ async def sync_from_bookorbit(db, user_id: int = 1) -> dict:
     config = await _get_config(db, user_id)
     if not config["enabled"]:
         return {"posted": 0, "skipped": 0, "errors": 0, "last_id": config["last_synced_id"]}
-    if not config["url"] or not config["username"] or not config["password"]:
+    if not has_credentials(config):
         return {"posted": 0, "skipped": 0, "errors": 0, "last_id": config["last_synced_id"]}
 
     clean_url = config["url"].rstrip("/")
     watermark = config["last_synced_id"]
+    headers = auth_headers(config["api_key"])
 
     from sqlalchemy import text as sqltext
 
     async with httpx.AsyncClient(timeout=_ANNOTATION_TIMEOUT) as client:
-        status, body = await _json_request(
-            client, f"{clean_url}/api/v1/auth/login",
-            method="POST",
-            json_data={"username": config["username"], "password": config["password"]},
-        )
-        if status != 200:
-            msg = body.get("message") or body.get("error") or f"HTTP {status}"
-            logger.warning("BookOrbit login failed (user %d): %s", user_id, msg)
-            await _save_config(db, user_id, {"bookorbit_disabled_reason": f"login_failed: {msg}"})
-            await db.commit()
-            return {"posted": 0, "skipped": 0, "errors": 0, "last_id": watermark}
+        # An API key needs no login round-trip, but a cheap /auth/me call gives
+        # the same "credentials rejected" signal the settings page shows.
+        if headers:
+            status, body = await _json_request(
+                client, f"{clean_url}{_AUTH_ME}", headers=headers,
+            )
+            if status != 200:
+                msg = _error_message(status, body)
+                logger.warning("BookOrbit API key rejected (user %d): %s", user_id, msg)
+                await _save_config(db, user_id, {"bookorbit_disabled_reason": f"auth_failed: {msg}"})
+                await db.commit()
+                return {"posted": 0, "skipped": 0, "errors": 0, "last_id": watermark}
+        else:
+            status, body = await _json_request(
+                client, f"{clean_url}/api/v1/auth/login",
+                method="POST",
+                json_data={"username": config["username"], "password": config["password"]},
+            )
+            if status != 200:
+                msg = _error_message(status, body)
+                logger.warning("BookOrbit login failed (user %d): %s", user_id, msg)
+                await _save_config(db, user_id, {"bookorbit_disabled_reason": f"login_failed: {msg}"})
+                await db.commit()
+                return {"posted": 0, "skipped": 0, "errors": 0, "last_id": watermark}
 
         await _save_config(db, user_id, {"bookorbit_disabled_reason": ""})
 
@@ -121,13 +218,25 @@ async def sync_from_bookorbit(db, user_id: int = 1) -> dict:
         page = 1
         while True:
             url = (
-                f"{clean_url}/api/v1/annotations"
+                f"{clean_url}{_ANNOTATIONS}"
                 f"?status=active&sortBy=createdAt&sortDir=asc"
                 f"&page={page}&pageSize={_PAGE_SIZE}"
             )
-            status, body = await _json_request(client, url)
+            status, body = await _json_request(client, url, headers=headers)
             if status != 200:
-                logger.warning("BookOrbit annotations fetch failed (user %d, page %d): %s", user_id, page, body)
+                msg = _error_message(status, body)
+                logger.warning(
+                    "BookOrbit annotations fetch failed (user %d, page %d): %s",
+                    user_id, page, msg,
+                )
+                # A credential/scope failure on the first page is a config
+                # problem, not an empty library — surface it instead of
+                # reporting a silent 0/0/0.
+                if page == 1 and status in (401, 403, 404):
+                    await _save_config(
+                        db, user_id, {"bookorbit_disabled_reason": f"fetch_failed: {msg}"},
+                    )
+                    await db.commit()
                 break
             items = body.get("items", [])
             if not items:

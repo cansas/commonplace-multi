@@ -87,6 +87,7 @@ async def settings_page(
     # BookOrbit sync config (per-user DB-backed)
     bookorbit_config = {
         "url": await _user_get(db, user_id, "bookorbit_url", ""),
+        "api_key": await _user_get(db, user_id, "bookorbit_api_key", ""),
         "username": await _user_get(db, user_id, "bookorbit_username", ""),
         "password": await _user_get(db, user_id, "bookorbit_password", ""),
         "enabled": await _user_get(db, user_id, "bookorbit_sync_enabled", False),
@@ -141,15 +142,20 @@ async def save_bookorbit_sync_settings(
     body: dict,
     db: AsyncSession = Depends(get_db),
 ):
-    """Save BookOrbit sync configuration (per-user DB-backed)."""
+    """Save BookOrbit sync configuration (per-user DB-backed).
+
+    Two credential styles are stored side by side: an API key (preferred) and
+    the legacy username/password pair. An empty API key falls back to the
+    password pair, so existing setups keep working.
+    """
     user_id = await get_current_user_id(request)
     from app.services.user_settings import set_ as _us
-    allowed = {"bookorbit_url", "bookorbit_username", "bookorbit_password",
-               "bookorbit_sync_enabled"}
+    allowed = {"bookorbit_url", "bookorbit_api_key", "bookorbit_username",
+               "bookorbit_password", "bookorbit_sync_enabled"}
     for k in allowed:
         if k in body:
             await _us(db, user_id, k, body[k])
-    if "bookorbit_password" in body or "bookorbit_sync_enabled" in body:
+    if ({"bookorbit_api_key", "bookorbit_password", "bookorbit_sync_enabled"} & set(body)):
         await _us(db, user_id, "bookorbit_disabled_reason", "")
     await db.commit()
     return {"ok": True}
@@ -161,24 +167,26 @@ async def test_bookorbit_connection(
     body: dict,
     db: AsyncSession = Depends(get_db),
 ):
-    """Test BookOrbit connection."""
+    """Test BookOrbit connection with an API key or username/password."""
     from app.services.bookorbit_sync import test_connection
     user_id = await get_current_user_id(request)
     from app.services.user_settings import get as _ug
 
-    url = body.get("bookorbit_url", "").strip()
-    username = body.get("bookorbit_username", "").strip()
-    password = body.get("bookorbit_password", "").strip()
+    url = (body.get("bookorbit_url") or "").strip()
+    api_key = (body.get("bookorbit_api_key") or "").strip()
+    username = (body.get("bookorbit_username") or "").strip()
+    password = (body.get("bookorbit_password") or "").strip()
 
     if not url:
         url = await _ug(db, user_id, "bookorbit_url", "")
+    if not api_key:
+        api_key = await _ug(db, user_id, "bookorbit_api_key", "")
     if not username:
         username = await _ug(db, user_id, "bookorbit_username", "")
     if not password:
         password = await _ug(db, user_id, "bookorbit_password", "")
 
-    result = await test_connection(url, username, password)
-    return result
+    return await test_connection(url, username, password, api_key)
 
 
 @router.post("/api/settings/bookorbit-sync-now")
@@ -187,13 +195,16 @@ async def trigger_bookorbit_sync(
     db: AsyncSession = Depends(get_db),
 ):
     """Manually trigger a BookOrbit sync for the current user."""
-    from app.services.bookorbit_sync import sync_from_bookorbit, _get_config
+    from app.services.bookorbit_sync import sync_from_bookorbit, _get_config, has_credentials
     user_id = await get_current_user_id(request)
     config = await _get_config(db, user_id)
     if not config["enabled"]:
         return {"ok": False, "error": "BookOrbit sync is not enabled. Save settings first."}
-    if not config["url"] or not config["username"]:
-        return {"ok": False, "error": "BookOrbit URL and username are not configured."}
+    if not has_credentials(config):
+        return {
+            "ok": False,
+            "error": "BookOrbit sync needs a server URL plus an API key or username and password.",
+        }
     result = await sync_from_bookorbit(db, user_id=user_id)
     return {"ok": True, "result": result}
 
