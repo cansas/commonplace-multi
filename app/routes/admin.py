@@ -13,6 +13,7 @@ from app.database import get_db
 from app.models import User, Invite
 from app.auth import get_current_user_id, hash_password, verify_password
 from app.csrf import template_context, csrf_guard
+from app.routes.share import external_base_url
 from app.template import render
 
 router = APIRouter(tags=["admin"])
@@ -104,7 +105,7 @@ async def create_invite(
     db.add(inv)
     await db.commit()
 
-    base_url = str(request.base_url).rstrip("/")
+    base_url = external_base_url(request)
     invite_url = f"{base_url}/setup/invite?token={token}"
 
     # Store in session for display
